@@ -31,6 +31,24 @@
 
 - **用到别的仓库**：复制 `scripts/release-summary/` 和对应入口文件，在对方仓库的 Settings → Secrets and variables → Actions 填上面几项即可。同一个企业微信 webhook、同一个模型 Key 可以被多个仓库共用；GitLab / Gitea 分别用 `.gitlab-ci.yml` / `hooks/post-receive`。
 
+## 触发规则（分支与谁提交）
+
+同一个仓库可以有多条分支：`main` 是发布分支，`deploy` 是测试分支，`feature/xxx` 等是开发分支。**只有 `main` 有新提交才会触发总结**：
+
+| 操作 | 是否触发 |
+| --- | --- |
+| 任何人把提交推到 `main`（直接 push、网页提交、合并 PR 到 `main`） | ✅ 触发，汇总「上次已推送 commit → 这次 `main`」之间的全部新提交（可包含多人多个提交） |
+| `deploy` 合并进 `main`（正常发版流程） | ✅ 触发 |
+| 推到 `deploy`、`feature/xxx` 等其他分支 | ❌ 不触发（测试 / 开发阶段不刷屏） |
+| 提 PR / issue / 评论但没合并进 `main` | ❌ 不触发 |
+| 打 tag、建 Release | ❌ 不触发 |
+| 提交全是 `chore:` / `docs:` / `ci:` / `build:` / `style:` / `test:` 或 merge commit | ❌ 过滤后没有内容就不发 |
+| 改仓库设置、wiki | ❌ 不触发 |
+
+- 不区分是谁提交的：任何人的提交进了 `main` 都会触发。
+- 消息发到 webhook 所在的企业微信群，群里所有人都能看到；想 @ 某人，把他的 userid 加到 `WECOM_MENTIONS`（消息末尾 `<@userid>`）。
+- 接入大仓库时注意：每次运行 `fetch-depth: 0` 拉完整历史，仓库很大时 checkout 会慢一些（可调小 fetch-depth，但首次无记录时找旧 tag 可能受影响）；私有仓库会消耗 Actions 分钟数；频繁往 `main` 推会每次发一条（已串行、同一 commit 不重复），想少发就约定 `main` 只通过合并 `deploy` 更新。
+
 ## 目录结构
 
 ```
