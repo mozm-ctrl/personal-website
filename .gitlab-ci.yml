@@ -1,4 +1,4 @@
-# 发版内容 AI 自动总结推送（GitLab CI 入口）
+# 发版内容 AI 自动总结推送（GitLab CI 入口，Go 版核心工具）
 #
 # 触发：main 分支有新提交（deploy 合并进 main）的 push pipeline；web 手动 pipeline 里为手动 job。
 # 如果仓库已有 .gitlab-ci.yml：把下面的 release-summary job 整段复制进去，
@@ -14,11 +14,12 @@
 #   GITLAB_TOKEN         read_api token，用于读取 MR 标题与描述（可选，Masked）
 #
 # 干跑测试：在 CI/CD → Run pipeline 选 main 分支，加变量 RELEASE_SUMMARY_DRY_RUN=1 后手动运行 release-summary。
-# 注意：默认使用 docker 执行器（image: python:3.12-slim）；shell 执行器请删除 image 并保证 runner 上有 python3。
+# 注意：默认使用 docker 执行器（image: golang:1.22，仅标准库无第三方依赖）；
+#       shell 执行器请删除 image 并保证 runner 上有 Go 1.22+。
 
 release-summary:
   stage: .post
-  image: python:3.12-slim
+  image: golang:1.22
   rules:
     - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
       when: on_success
@@ -29,6 +30,8 @@ release-summary:
   variables:
     GIT_DEPTH: "0"
     GIT_STRATEGY: fetch
+    GOTOOLCHAIN: local
+    GOCACHE: "$CI_PROJECT_DIR/.go-cache"
     RELEASE_SUMMARY_TO: "$CI_COMMIT_SHA"
     RELEASE_SUMMARY_FALLBACK_FROM: "$CI_COMMIT_BEFORE_SHA"
     RELEASE_SUMMARY_BRANCH: "$CI_COMMIT_BRANCH"
@@ -37,5 +40,7 @@ release-summary:
     key: "release-summary-state-$CI_PROJECT_ID"
     paths:
       - .release-summary-state.json
+      - .go-cache/
   script:
-    - python3 scripts/release-summary/release_summary.py run
+    - (cd scripts/release-summary && go build -o /tmp/release-summary .)
+    - /tmp/release-summary run

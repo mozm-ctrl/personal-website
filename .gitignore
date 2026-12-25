@@ -2,6 +2,6 @@
 .release-summary-state.json
 .release-summary-state.json.lock
 
-# Python
-__pycache__/
-*.pyc
+# Go 构建产物 / 本地缓存
+scripts/release-summary/release-summary
+scripts/release-summary/.go-cache/

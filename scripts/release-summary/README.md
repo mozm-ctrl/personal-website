@@ -2,7 +2,7 @@
 
 当 `deploy` 合并进 `main` 时，自动把「上次发版 → 本次发版」之间的提交整理成中文发版总结，推送到企业微信群机器人，替代人工写发版说明。
 
-一份核心逻辑（`scripts/release-summary/release_summary.py`），三个平台入口：
+一份核心逻辑（`scripts/release-summary/`，**Go 1.22+**，仅标准库、无第三方依赖），三个平台入口：
 
 | 平台 | 入口文件 | 触发 |
 | --- | --- | --- |
@@ -16,10 +16,16 @@
 
 ```
 scripts/release-summary/
-├── release_summary.py      # 核心脚本（仅 Python 3.8+ 标准库 + git，无第三方依赖）
+├── go.mod                  # Go 模块（仅标准库，无第三方依赖）
+├── main.go                 # 入口：CLI 参数 / 环境变量 / 主流程
+├── git.go                  # git 采集、区间计算、噪音过滤、改动统计
+├── summary.go              # 提示词、大模型调用（Anthropic / OpenAI 兼容）、规则分类
+├── render.go               # 消息渲染、4096 字节截断、版本 / 时间
+├── wecom.go                # 企业微信 markdown 推送与重试
+├── pr.go                   # GitHub / GitLab / Gitea PR/MR 信息
+├── state.go, lock_*.go     # 状态文件与文件锁
+├── release_summary_test.go # 全部离线可跑的测试（go test）
 ├── config.example.env      # 环境变量示例（复制为 .env 或 CI 变量，不要提交真实密钥）
-├── tests/
-│   └── test_release_summary.py  # 标准库 unittest，全部离线可跑
 ├── examples/
 │   └── sample-output.md    # 本地干跑示例输出
 ├── README.md               # 本文档：接入配置、Secrets、测试
@@ -35,7 +41,7 @@ hooks/post-receive                      # Gitea / 裸仓库钩子
 入口（GitHub Actions / GitLab CI / post-receive）
   │  传入本次 commit（--to / RELEASE_SUMMARY_TO）和 before（--fallback-from）
   ▼
-release_summary.py run
+release-summary run（编译后的二进制）
   1. 读状态文件：last_pushed_commit = 上次「成功推送」的 commit
      - 本次 commit 已推送过 → 跳过（同一 commit 只推一次）
      - 否则区间 = last_pushed_commit..本次 commit
@@ -51,30 +57,44 @@ release_summary.py run
 
 ## 本地干跑（不需要任何密钥）
 
+需要本机有 Go 1.22+。在仓库根目录先编译一次（产物放到任意位置，这里用 `/tmp/release-summary`）：
+
 ```bash
-# 在仓库根目录，用示例 commit 区间干跑（没有模型 Key 时自动用规则分类）
-python3 scripts/release-summary/release_summary.py dry-run --from HEAD~10 --to HEAD
+(cd scripts/release-summary && go build -o /tmp/release-summary .)
+```
+
+然后：
+
+```bash
+# 用示例 commit 区间干跑（没有模型 Key 时自动用规则分类）
+/tmp/release-summary dry-run --from HEAD~10 --to HEAD
 
 # 指定区间 / 分支 / 时区 / @ 人
-python3 scripts/release-summary/release_summary.py dry-run \
+/tmp/release-summary dry-run \
   --from v1.0.0 --to HEAD --branch main --mentions zhangsan,lisi
 
 # 只看收集到的提交与噪音过滤结果（JSON，不调用模型）
-python3 scripts/release-summary/release_summary.py collect --from HEAD~10 --to HEAD
+/tmp/release-summary collect --from HEAD~10 --to HEAD
 
 # 用真实模型生成（不推送），验证模型配置
-ANTHROPIC_API_KEY=sk-ant-xxx python3 scripts/release-summary/release_summary.py dry-run --from HEAD~10 --to HEAD
+ANTHROPIC_API_KEY=sk-ant-xxx /tmp/release-summary dry-run --from HEAD~10 --to HEAD
 
 # 真正推送一次（会更新状态文件）
 WECOM_WEBHOOK='https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxx' \
 ANTHROPIC_API_KEY=sk-ant-xxx \
-python3 scripts/release-summary/release_summary.py run --from HEAD~10 --to HEAD
+/tmp/release-summary run --from HEAD~10 --to HEAD
+```
+
+不想先编译也可以直接 `go run`（注意 `--repo` 要指向仓库根目录）：
+
+```bash
+(cd scripts/release-summary && go run . dry-run --repo ../.. --from HEAD~10 --to HEAD)
 ```
 
 `dry-run` 只把渲染后的消息打印到 stdout，不推送、不更新状态；日志打到 stderr。
 干跑时如果该 commit 已经推送过，会直接提示「已经推送过」；加 `--force` 可以预览（干跑不会真的重推）。
 
-## 核心脚本 CLI 与环境变量
+## 核心工具 CLI 与环境变量
 
 ### 命令
 
@@ -221,7 +241,7 @@ python3 scripts/release-summary/release_summary.py run --from HEAD~10 --to HEAD
    - 可选：`WECOM_MENTIONS`、`ANTHROPIC_MODEL`、`RELEASE_SUMMARY_PROVIDER`、`LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL`、`GITLAB_TOKEN`（Masked，`read_api`）。
 3. 触发：`main` 的 push pipeline（`deploy` 合并进 `main` 的提交）自动运行。job 已配置 `resource_group: release-summary`（串行）与 `GIT_DEPTH: "0"`（完整历史）。
 4. 测试：CI/CD → **Run pipeline** 选 `main` 分支，添加变量 `RELEASE_SUMMARY_DRY_RUN=1` 后手动运行 `release-summary` job；日志里可看到消息预览。
-5. 默认 `image: python:3.12-slim`（docker 执行器）；shell 执行器请删掉 `image` 行并确保 runner 上有 `python3`。
+5. 默认 `image: golang:1.22`（docker 执行器，仅标准库无第三方依赖）；shell 执行器请删掉 `image` 行并确保 runner 上有 Go 1.22+。
 6. GitLab 的 `cache` 依赖 runner 配置；如果 runner 不带共享缓存，请把 `RELEASE_SUMMARY_STATE_FILE` 指到共享存储，或固定使用同一台 runner。
 
 ### Gitea / 裸 Git 仓库（post-receive）
@@ -248,14 +268,15 @@ python3 scripts/release-summary/release_summary.py run --from HEAD~10 --to HEAD
    模板见 `scripts/release-summary/config.example.env`。
 3. 钩子的工作方式：
    - 监听 `refs/heads/main`（可用 `RELEASE_SUMMARY_BRANCH` 改分支）；
-   - 从本次推送的 commit 里读取 `scripts/release-summary/release_summary.py` 运行（脚本随仓库走，服务器不用单独安装；也可以用 `RELEASE_SUMMARY_SCRIPT` 指定固定路径）；
+   - 从本次推送的 commit 里取出 `scripts/release-summary` 的 Go 源码，编译后运行（源码随仓库走，服务器不用单独安装；也可以用 `RELEASE_SUMMARY_BIN` 指定预编译二进制，或 `RELEASE_SUMMARY_DIR` 指定源码目录）；
    - 状态文件 `release-summary-state.json`、日志 `release-summary.log` 都在裸仓库根目录；
-   - 服务器需要 `git` 和 `python3`（3.8+，仅标准库）；
+   - 服务器需要 `git`、`tar` 和 Go 1.22+（仅标准库，无第三方依赖；服务器装不了 Go 时设置 `RELEASE_SUMMARY_BIN` 指向预编译二进制）；
    - 钩子失败不影响 push，日志会写明原因；状态未更新时下次推送自动重试。
 4. 测试：往 `main` 推一个提交后查看 `<裸仓库>/release-summary.log`；或手动干跑：
    ```bash
-   # 在本地克隆（有工作区）里，对裸仓库运行干跑；脚本从工作区读取，git 操作指向裸仓库
-   python3 scripts/release-summary/release_summary.py dry-run --repo /path/to/repo.git --from HEAD~5 --to HEAD
+   # 在本地克隆（有工作区）里编译，然后对裸仓库运行干跑；git 操作指向裸仓库
+   (cd scripts/release-summary && go build -o /tmp/release-summary .)
+   /tmp/release-summary dry-run --repo /path/to/repo.git --from HEAD~5 --to HEAD
    ```
    （`dry-run` 也可以在本地仓库直接跑，不需要钩子。）
 
@@ -264,22 +285,24 @@ python3 scripts/release-summary/release_summary.py run --from HEAD~10 --to HEAD
 1. 复制 `scripts/release-summary/` 目录、`hooks/post-receive`，以及对应平台的入口文件（`.github/workflows/release-summary.yml` / `.gitlab-ci.yml`）。
 2. 把 `.release-summary-state.json`、`.release-summary-state.json.lock` 加入目标仓库的 `.gitignore`。
 3. 按上面的「平台接入」配置 Secrets / Variables / `release-summary.env`。
-4. 先干跑验证：`python3 scripts/release-summary/release_summary.py dry-run --from HEAD~5 --to HEAD`。
+4. 先干跑验证：`(cd scripts/release-summary && go build -o /tmp/release-summary .) && /tmp/release-summary dry-run --from HEAD~5 --to HEAD`。
 5. 只启用一个入口，或让多个入口共用同一个状态文件，避免跨机器重复推送。
 
 ## 测试
 
 ```bash
-# 全部单元测试（离线，不需要任何密钥；会起本地 mock HTTP 服务）
-python3 -m unittest discover -s scripts/release-summary/tests -v
+# 全部测试（离线，不需要任何密钥；会起本地 mock HTTP 服务）
+(cd scripts/release-summary && go test ./... -v)
+
+# 静态检查
+(cd scripts/release-summary && go vet ./... && gofmt -l .)   # gofmt 应无输出
 
 # 入口配置语法检查
 ruby -ryaml -e 'YAML.load_file(".github/workflows/release-summary.yml"); YAML.load_file(".gitlab-ci.yml"); puts "yaml ok"'
 bash -n hooks/post-receive && echo "hook syntax ok"
-python3 -m py_compile scripts/release-summary/release_summary.py && echo "python ok"
 
 # 本地用仓库真实提交区间干跑
-python3 scripts/release-summary/release_summary.py dry-run --from HEAD~10 --to HEAD
+(cd scripts/release-summary && go build -o /tmp/release-summary .) && /tmp/release-summary dry-run --from HEAD~10 --to HEAD
 ```
 
 测试覆盖：结构化中文输出、固定三段结构、噪音过滤（默认/自定义/关闭）、区间计算（显式 / 状态 / before / tag / 回溯窗口）、
