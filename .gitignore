@@ -1,0 +1,7 @@
+# 发版总结运行状态（由 scripts/release-summary 写入，不要提交）
+.release-summary-state.json
+.release-summary-state.json.lock
+
+# Go 构建产物 / 本地缓存
+scripts/release-summary/release-summary
+scripts/release-summary/.go-cache/

@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# 发版内容 AI 自动总结推送 —— Gitea / 裸 Git 仓库 post-receive 钩子（Go 版核心工具）
+#
+# 作用：当 main 分支有新提交（deploy 合并进 main）时，编译/运行仓库里的
+#       scripts/release-summary（Go），把「上次已推送的 commit → 本次 commit」
+#       总结后推送到企业微信群机器人。
+#
+# 安装（裸仓库）：
+#   cp hooks/post-receive /path/to/repo.git/hooks/post-receive
+#   chmod +x /path/to/repo.git/hooks/post-receive
+#
+# 安装（Gitea，推荐放在 post-receive.d，不会覆盖 Gitea 自己的钩子）：
+#   cp hooks/post-receive /path/to/gitea-repositories/<owner>/<repo>.git/hooks/post-receive.d/release-summary
+#   chmod +x /path/to/gitea-repositories/<owner>/<repo>.git/hooks/post-receive.d/release-summary
+#
+# 配置：在裸仓库根目录创建 release-summary.env（chmod 600），例如：
+#   WECOM_WEBHOOK=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxx
+#   WECOM_MENTIONS=zhangsan,lisi
+#   ANTHROPIC_API_KEY=sk-ant-xxxx
+#   ANTHROPIC_MODEL=claude-sonnet-5-6
+#   RELEASE_SUMMARY_PROVIDER=anthropic
+#   # 可选：预编译好的 release-summary 二进制（设置了就不需要服务器装 Go）
+#   # RELEASE_SUMMARY_BIN=/opt/release-summary/release-summary
+#   # 可选：核心工具源码目录（默认从本次推送的 commit 里取 scripts/release-summary 编译）
+#   # RELEASE_SUMMARY_DIR=/opt/release-summary/src
+#   # 可选：状态文件、日志、分支、噪音规则等，见 scripts/release-summary/README.md
+#
+# 运行日志：<裸仓库>/release-summary.log
+# 状态文件：<裸仓库>/release-summary-state.json（记录上次已推送的 commit，用于去重）
+#
+# 服务器需要：git、tar，以及 Go 1.22+（仅标准库，无第三方依赖；或设置 RELEASE_SUMMARY_BIN）。
+
+set -u
+
+ZERO="0000000000000000000000000000000000000000"
+REPO_DIR="${GIT_DIR:-$(pwd)}"
+ENV_FILE="${RELEASE_SUMMARY_ENV_FILE:-$REPO_DIR/release-summary.env}"
+
+if [ -f "$ENV_FILE" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+  set +a
+fi
+
+BRANCH="${RELEASE_SUMMARY_BRANCH:-main}"
+LOG_FILE="${RELEASE_SUMMARY_LOG:-$REPO_DIR/release-summary.log}"
+STATE_FILE="${RELEASE_SUMMARY_STATE_FILE:-$REPO_DIR/release-summary-state.json}"
+
+log() {
+  printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+TMP_DIR=""
+BIN_PATH=""
+
+cleanup() {
+  if [ -n "$TMP_DIR" ]; then
+    rm -rf "$TMP_DIR"
+  fi
+  TMP_DIR=""
+  BIN_PATH=""
+}
+
+build_from_dir() {
+  local src_dir="$1" out="$2"
+  ( cd "$src_dir" && GOTOOLCHAIN=local go build -o "$out" . ) >> "$LOG_FILE" 2>&1
+}
+
+resolve_bin() {
+  local commit="$1" candidate
+  BIN_PATH=""
+  TMP_DIR=""
+
+  if [ -n "${RELEASE_SUMMARY_BIN:-}" ] && [ -x "$RELEASE_SUMMARY_BIN" ]; then
+    BIN_PATH="$RELEASE_SUMMARY_BIN"
+    return 0
+  fi
+
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/release-summary-XXXXXX" 2>/dev/null)" || { TMP_DIR=""; return 1; }
+  # 钩子运行环境常常没有可写的 HOME，把 Go 缓存放到临时目录
+  export GOCACHE="${GOCACHE:-$TMP_DIR/gocache}"
+  export GOPATH="${GOPATH:-$TMP_DIR/gopath}"
+
+  # 1) 显式指定的源码目录
+  if [ -n "${RELEASE_SUMMARY_DIR:-}" ] && [ -f "$RELEASE_SUMMARY_DIR/go.mod" ]; then
+    if build_from_dir "$RELEASE_SUMMARY_DIR" "$TMP_DIR/release-summary"; then
+      BIN_PATH="$TMP_DIR/release-summary"
+      return 0
+    fi
+  fi
+
+  # 2) 从本次推送的 commit 里取出 Go 源码并编译：源码随仓库走，服务器不用单独安装
+  if git -C "$REPO_DIR" archive "$commit" scripts/release-summary 2>/dev/null | tar -x -C "$TMP_DIR" 2>/dev/null \
+     && [ -f "$TMP_DIR/scripts/release-summary/go.mod" ]; then
+    if build_from_dir "$TMP_DIR/scripts/release-summary" "$TMP_DIR/release-summary"; then
+      BIN_PATH="$TMP_DIR/release-summary"
+      return 0
+    fi
+    log "从 commit 编译核心工具失败，尝试其他位置"
+  fi
+
+  # 3) 常见安装位置
+  for candidate in "$REPO_DIR/release-summary" "/opt/release-summary" "$REPO_DIR/../scripts/release-summary"; do
+    if [ -f "$candidate/go.mod" ]; then
+      if build_from_dir "$candidate" "$TMP_DIR/release-summary"; then
+        BIN_PATH="$TMP_DIR/release-summary"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+while read -r oldrev newrev refname || [ -n "${oldrev:-}" ]; do
+  [ "${refname:-}" = "refs/heads/$BRANCH" ] || continue
+  [ "$newrev" = "$ZERO" ] && continue          # 分支被删除
+  [ "$oldrev" = "$newrev" ] && continue
+
+  if [ -z "${RELEASE_SUMMARY_BIN:-}" ] && ! command -v go >/dev/null 2>&1; then
+    log "未找到 go 工具链，无法编译发版总结工具；请安装 Go 1.22+，或设置 RELEASE_SUMMARY_BIN 指向预编译二进制"
+    continue
+  fi
+
+  if ! resolve_bin "$newrev"; then
+    log "找不到或编译不了核心工具 scripts/release-summary（可设置 RELEASE_SUMMARY_BIN / RELEASE_SUMMARY_DIR）"
+    cleanup
+    continue
+  fi
+
+  cmd=("$BIN_PATH" run --repo "$REPO_DIR" --to "$newrev" --branch "$BRANCH" --state-file "$STATE_FILE")
+  if [ "$oldrev" != "$ZERO" ]; then
+    cmd+=(--fallback-from "$oldrev")
+  fi
+
+  log "开始处理 $refname: ${oldrev:0:7} -> ${newrev:0:7}"
+  if "${cmd[@]}" >> "$LOG_FILE" 2>&1; then
+    log "处理完成 ${newrev:0:7}"
+  else
+    rc=$?
+    log "处理失败（exit $rc），详见上方日志；状态未更新，下次推送会自动重试"
+  fi
+
+  cleanup
+done
+
+# post-receive 的退出码不影响 push 是否成功，这里始终返回 0，避免给推送者报错
+exit 0
