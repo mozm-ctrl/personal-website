@@ -1,0 +1,101 @@
+# 发版内容 AI 自动总结推送（GitHub Actions 入口）
+#
+# 触发：main 分支有新提交（即 deploy 合并进 main）时，自动总结「上次已推送的 commit → 本次 commit」
+#       并推送到企业微信群机器人。
+#
+# 需要配置（Settings → Secrets and variables → Actions）：
+#   Secrets:
+#     WECOM_WEBHOOK        企业微信群机器人 webhook 地址（必填）
+#     ANTHROPIC_API_KEY    Anthropic API Key（默认模型提供方）
+#     LLM_API_KEY          OpenAI 兼容接口的 Key（可选，RELEASE_SUMMARY_PROVIDER=openai 时用）
+#   Variables（非敏感）:
+#     WECOM_MENTIONS       要 @ 的成员 userid，逗号分隔（可选）
+#     ANTHROPIC_MODEL      模型名（可选，默认 claude-sonnet-5-6）
+#     RELEASE_SUMMARY_PROVIDER  auto | anthropic | openai | heuristic（可选，默认 auto）
+#     LLM_BASE_URL / LLM_MODEL  OpenAI 兼容接口地址与模型名（可选）
+#
+# 手动测试：Actions → Release Summary → Run workflow，from/to 留空即可干跑预览（默认 dry_run=true）。
+
+name: Release Summary
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      from:
+        description: '起始 commit / tag（留空 = 上次已推送的 commit，其次上次 tag / 最近 20 个提交）'
+        required: false
+        default: ''
+      to:
+        description: '结束 commit / ref（留空 = 当前 main 最新提交）'
+        required: false
+        default: ''
+      dry_run:
+        description: '干跑：只打印消息，不推送、不更新记录'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+# 同一分支上的发版总结串行执行，避免多个 run 并发时重复推送
+concurrency:
+  group: release-summary-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-summary:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout（完整历史，用于计算 commit 区间和 diff）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: scripts/release-summary/go.mod
+          cache: false
+
+      - name: Build release-summary
+        working-directory: scripts/release-summary
+        run: go build -o "$RUNNER_TEMP/release-summary" .
+
+      # 状态文件记录「上次已推送的 commit」，跨 run 通过 Actions Cache 传递
+      - name: Restore release summary state
+        uses: actions/cache/restore@v4
+        with:
+          path: .release-summary-state.json
+          key: release-summary-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            release-summary-state-
+
+      - name: Generate and push release summary
+        env:
+          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+          WECOM_MENTIONS: ${{ vars.WECOM_MENTIONS }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_MODEL: ${{ vars.ANTHROPIC_MODEL }}
+          RELEASE_SUMMARY_PROVIDER: ${{ vars.RELEASE_SUMMARY_PROVIDER }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_SUMMARY_FROM: ${{ inputs.from }}
+          RELEASE_SUMMARY_TO: ${{ inputs.to || github.sha }}
+          RELEASE_SUMMARY_FALLBACK_FROM: ${{ github.event.before }}
+          RELEASE_SUMMARY_BRANCH: ${{ github.ref_name }}
+          RELEASE_SUMMARY_DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+        run: '"$RUNNER_TEMP/release-summary" run'
+
+      # 只在推送成功（脚本 exit 0 且状态文件已更新）后保存状态；失败时不保存，下次自动重试
+      - name: Save release summary state
+        if: success() && hashFiles('.release-summary-state.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .release-summary-state.json
+          key: release-summary-state-${{ github.run_id }}-${{ github.run_attempt }}
