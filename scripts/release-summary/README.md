@@ -10,6 +10,27 @@
 | GitLab | `.gitlab-ci.yml` 的 `release-summary` job | `main` 的 push pipeline；或 web 手动 pipeline |
 | Gitea / 裸仓库 | `hooks/post-receive` | 推到 `main` 的 post-receive 钩子 |
 
+## 它是什么，需要什么
+
+- **不需要下载或安装**：它跑在 GitHub Actions（GitLab CI / 服务器钩子同理）的云端环境里，代码就在本仓库中；你只需要正常往 `main` 合并代码。
+- **不是独立服务 / 接口**：没有要部署的服务器或域名。它只是一段自动化脚本 + workflow，对外只调用两个现成接口：
+
+  ```
+  main 有新提交 → GitHub Actions 运行 scripts/release-summary
+                → 调模型网关生成中文总结
+                → 调企业微信群机器人 webhook 发到群
+  ```
+
+- **要跑起来需要三样**：
+
+  | 要配的东西 | 说明 |
+  | --- | --- |
+  | 仓库里的 `scripts/release-summary/` + `.github/workflows/release-summary.yml` | 代码和触发器（本仓库已就绪） |
+  | `WECOM_WEBHOOK` | 企业微信群机器人 webhook，发到哪个群 |
+  | 模型网关：`LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL`、`RELEASE_SUMMARY_PROVIDER=openai` | 让 AI 写总结（或改用 `ANTHROPIC_API_KEY`） |
+
+- **用到别的仓库**：复制 `scripts/release-summary/` 和对应入口文件，在对方仓库的 Settings → Secrets and variables → Actions 填上面几项即可。同一个企业微信 webhook、同一个模型 Key 可以被多个仓库共用；GitLab / Gitea 分别用 `.gitlab-ci.yml` / `hooks/post-receive`。
+
 ## 目录结构
 
 ```
@@ -115,6 +136,7 @@ ruby -ryaml -e 'YAML.load_file(".github/workflows/release-summary.yml"); YAML.lo
 ## 常见问题
 
 - **没收到消息**：看日志 `[skip]`（已推送过 / 全是噪音提交）或 `[error]`。
+- **手动 Run workflow 会绕过噪音过滤吗**：不会，过滤发生在总结之前，自动和手动触发都一样。
 - **想重推一次**：加 `--force` / `RELEASE_SUMMARY_FORCE=1`。
 - **想换模型**：改 `RELEASE_SUMMARY_PROVIDER` 和对应 Key / 模型名。
 - **`@` 没生效**：`WECOM_MENTIONS` 填企业微信通讯录 userid（不是姓名/手机号）。
